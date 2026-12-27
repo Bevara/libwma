@@ -1,6 +1,11 @@
 # libwma
 
-This filter decodes Windows Media Audio versions 1 and 2 in ASF (.wma) using Rockbox's fixed-point libwma.
+This filter decodes Windows Media Audio versions 1 and 2 using Rockbox's fixed-point libwma.
+
+## How to use it
+
+`asfdmx_1;libwma_1`, for `.wma`, `.wmv` and `.asf` files: `asfdmx` reads the file and gives the
+packets of the sound. WMA Pro, Lossless and Voice are other codecs, read by `ffmpeg-wmapro`.
 
 ## Requirements
 

@@ -1,5 +1,5 @@
-/* wma_decode.h - Windows Media Audio v1/v2 in ASF, decoded by Rockbox's
- * fixed-point libwma.
+/* wma_decode.h - Windows Media Audio v1/v2, decoded by Rockbox's fixed-point
+ * libwma.
  *
  * This side sees only Rockbox's headers and exposes a C API with no borrowed
  * types; dec_wma.c sees only GPAC's. It also builds natively, for checking
@@ -10,33 +10,35 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct wma_file wma_file;
+typedef struct wma_stream wma_stream;
 
 /* error codes */
-#define WMA_ERR_NOT_ASF     -1  /* no ASF header object */
-#define WMA_ERR_NO_AUDIO    -2  /* no audio stream */
-#define WMA_ERR_CODEC       -3  /* audio, but not WMA v1 or v2 */
-#define WMA_ERR_TRUNCATED   -4  /* header or data object cut short */
-#define WMA_ERR_MEMORY      -5
-#define WMA_ERR_DECODE      -6
-#define WMA_ERR_BUSY        -7  /* another file is open: libwma keeps its state in globals */
+#define WMA_ERR_CODEC       -1  /* not WMA v1 or v2, or not described */
+#define WMA_ERR_MEMORY      -2
+#define WMA_ERR_DECODE      -3
+#define WMA_ERR_BUSY        -4  /* another stream is open: libwma keeps its state in globals */
 
-/* Parses the header of a whole ASF file held in memory (data must stay valid
- * until wma_close). Returns NULL and sets *err on failure. */
-wma_file *wma_open(const uint8_t *data, size_t size, int *err);
+/* format: the WAVEFORMATEX of the stream and what follows it. Returns NULL and
+ * sets *err on failure. */
+wma_stream *wma_open(const uint8_t *format, size_t size, int *err);
 
-int wma_channels(const wma_file *f);
-int wma_sample_rate(const wma_file *f);
-int wma_bit_rate(const wma_file *f);
-int wma_version(const wma_file *f);            /* 1 or 2 */
-uint64_t wma_duration_ms(const wma_file *f);   /* play duration minus preroll, 0 if unknown */
+int wma_channels(const wma_stream *f);
+int wma_sample_rate(const wma_stream *f);
+int wma_frame_samples(const wma_stream *f);
 int wma_max_samples(void);                     /* most samples per channel one wma_decode returns */
+
+/* The packet to decode next: data must stay valid until it is all decoded. */
+void wma_packet(wma_stream *f, const uint8_t *data, size_t size);
 
 /* Decodes the next frame into pcm (interleaved signed 16-bit, room for
  * wma_max_samples() * channels). Returns the number of samples per channel,
- * 0 at the end of the stream, or a WMA_ERR_ code. */
-int wma_decode(wma_file *f, int16_t *pcm);
+ * 0 at the end of the packet, or a WMA_ERR_ code. */
+int wma_decode(wma_stream *f, int16_t *pcm);
 
-void wma_close(wma_file *f);
+/* What is left once all the packets are decoded: the end of the last frame.
+ * Same pcm and result as wma_decode. */
+int wma_flush(wma_stream *f, int16_t *pcm);
+
+void wma_close(wma_stream *f);
 
 #endif

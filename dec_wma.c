@@ -5,15 +5,13 @@
  *  fixed-point libwma (https://www.rockbox.org, LGPL-2.1-or-later, itself
  *  derived from FFmpeg's WMA decoder).
  *
- *  Windows Media Audio versions 1 and 2 (format tags 0x160 and 0x161), in
- *  ASF. The whole file arrives as one packet: wma_decode.c reads the ASF
- *  header and data packets itself and feeds the superframes to libwma; this
- *  file only sees GPAC. WMA Pro, Lossless and Voice are other codecs and are
- *  refused.
+ *  Windows Media Audio versions 1 and 2, from a demultiplexer (asfdmx) that
+ *  gives the WAVEFORMATEX of the stream as decoder configuration. WMA Pro,
+ *  Lossless and Voice are other codecs.
  *
- *  The output keeps the decoder's delay of one frame (512 to 2048 samples,
- *  after the sample rate) at its start, as Rockbox plays it: ASF carries no
- *  count of samples to trim.
+ *  libwma gives a frame more at the start than there is to hear, and the
+ *  encoder puts another before the sound: both are dropped, so that the sound
+ *  starts at the time of the first packet.
  */
 
 #include <gpac/filters.h>
@@ -23,186 +21,167 @@
 
 #include "wma_decode.h"
 
-/* output is sent in packets of about one second at 44.1 kHz */
-#define WMADEC_PACKET_FRAMES 44100
-
 typedef struct
 {
 	GF_FilterPid *ipid, *opid;
+	wma_stream *dec;
+	s16 *frame;
+	u32 channels, rate, timescale;
+	u32 skip;	   /* samples left to drop at the start */
+	Bool started;
+	u64 first, sent; /* time of the first packet, samples sent since */
+	u32 nb_errors;
 } GF_WMADecCtx;
+
+static void wmadec_close(GF_WMADecCtx *ctx)
+{
+	wma_close(ctx->dec);
+	ctx->dec = NULL;
+	gf_free(ctx->frame);
+	ctx->frame = NULL;
+}
 
 static GF_Err wmadec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)
 {
 	GF_WMADecCtx *ctx = (GF_WMADecCtx *)gf_filter_get_udta(filter);
+	const GF_PropertyValue *p;
+	int err = 0;
+
 	if (is_remove)
 	{
 		if (ctx->opid)
-		{
 			gf_filter_pid_remove(ctx->opid);
-			ctx->opid = NULL;
-		}
-		ctx->ipid = NULL;
+		ctx->opid = ctx->ipid = NULL;
+		wmadec_close(ctx);
 		return GF_OK;
 	}
 	if (!gf_filter_pid_check_caps(pid))
 		return GF_NOT_SUPPORTED;
+	p = gf_filter_pid_get_property(pid, GF_PROP_PID_DECODER_CONFIG);
+	if (!p || !p->value.data.ptr)
+		return GF_NOT_SUPPORTED;
+
+	wmadec_close(ctx);
+	ctx->dec = wma_open(p->value.data.ptr, p->value.data.size, &err);
+	if (!ctx->dec)
+	{
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[WMADec] %s\n", (err == WMA_ERR_BUSY) ? "another WMA stream is being decoded" : (err == WMA_ERR_MEMORY) ? "out of memory" : "not WMA version 1 or 2"));
+		return (err == WMA_ERR_MEMORY) ? GF_OUT_OF_MEM : GF_NOT_SUPPORTED;
+	}
+	ctx->channels = (u32)wma_channels(ctx->dec);
+	ctx->rate = (u32)wma_sample_rate(ctx->dec);
+	ctx->started = GF_FALSE;
+	ctx->frame = (s16 *)gf_malloc(sizeof(s16) * wma_max_samples() * ctx->channels);
+	if (!ctx->frame)
+		return GF_OUT_OF_MEM;
+	p = gf_filter_pid_get_property(pid, GF_PROP_PID_TIMESCALE);
+	ctx->timescale = (p && p->value.uint) ? p->value.uint : 1000;
 
 	ctx->ipid = pid;
 	gf_filter_pid_set_framing_mode(pid, GF_TRUE);
-
 	if (!ctx->opid)
 		ctx->opid = gf_filter_pid_new(filter);
-
-	/* Everything the graph needs is set here, before any data has been read:
-	   GPAC resolves the graph from these properties. Rate and channel count
-	   are placeholders, corrected in process() once the ASF header is read. */
+	if (!ctx->opid)
+		return GF_OUT_OF_MEM;
+	gf_filter_pid_copy_properties(ctx->opid, pid);
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_UNFRAMED, NULL);
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_DECODER_CONFIG, NULL);
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_BITRATE, NULL);
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_AUDIO));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_AUDIO_FORMAT, &PROP_UINT(GF_AUDIO_FMT_S16));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT(44100));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(44100));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(2));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT, &PROP_LONGUINT(GF_AUDIO_CH_FRONT_LEFT | GF_AUDIO_CH_FRONT_RIGHT));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT(ctx->rate));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(ctx->rate));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(ctx->channels));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT,
+		&PROP_LONGUINT((ctx->channels == 1) ? GF_AUDIO_CH_FRONT_CENTER : (GF_AUDIO_CH_FRONT_LEFT | GF_AUDIO_CH_FRONT_RIGHT)));
 	return GF_OK;
 }
 
-static GF_Err wmadec_send(GF_WMADecCtx *ctx, const s16 *pcm, u32 frames, u32 channels, u64 cts)
+static GF_Err wmadec_send(GF_WMADecCtx *ctx, const s16 *pcm, u32 samples)
 {
+	const u32 size = samples * ctx->channels * 2;
+	GF_FilterPacket *dst;
 	u8 *output;
-	GF_FilterPacket *dst_pck = gf_filter_pck_new_alloc(ctx->opid, frames * channels * 2, &output);
-	if (!dst_pck)
-		return GF_OUT_OF_MEM;
-	memcpy(output, pcm, frames * channels * 2);
-	gf_filter_pck_set_cts(dst_pck, cts);
-	gf_filter_pck_set_duration(dst_pck, frames);
-	gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
-	return gf_filter_pck_send(dst_pck);
-}
 
-static const char *wmadec_error(int err)
-{
-	switch (err)
+	if (ctx->skip >= samples)
 	{
-	case WMA_ERR_NOT_ASF: return "not an ASF file";
-	case WMA_ERR_NO_AUDIO: return "no audio stream";
-	case WMA_ERR_CODEC: return "the audio stream is not WMA version 1 or 2 (WMA Pro, Lossless and Voice are not supported)";
-	case WMA_ERR_TRUNCATED: return "truncated file";
-	case WMA_ERR_MEMORY: return "out of memory";
-	case WMA_ERR_BUSY: return "another WMA file is being decoded";
-	default: return "decoding error";
+		ctx->skip -= samples;
+		return GF_OK;
 	}
+	dst = gf_filter_pck_new_alloc(ctx->opid, size - ctx->skip * ctx->channels * 2, &output);
+	if (!dst)
+		return GF_OUT_OF_MEM;
+	memcpy(output, pcm + ctx->skip * ctx->channels, size - ctx->skip * ctx->channels * 2);
+	samples -= ctx->skip;
+	ctx->skip = 0;
+	gf_filter_pck_set_cts(dst, ctx->first + ctx->sent);
+	gf_filter_pck_set_duration(dst, samples);
+	gf_filter_pck_set_sap(dst, GF_FILTER_SAP_1);
+	ctx->sent += samples;
+	return gf_filter_pck_send(dst);
 }
 
 static GF_Err wmadec_process(GF_Filter *filter)
 {
+	GF_WMADecCtx *ctx = (GF_WMADecCtx *)gf_filter_get_udta(filter);
 	GF_FilterPacket *pck;
 	const u8 *data;
-	u32 size, channels, sample_rate, pending = 0, errors = 0;
-	u64 cts = 0;
-	s16 *acc, *frame;
-	int err = 0;
-	wma_file *wf;
-	GF_WMADecCtx *ctx = (GF_WMADecCtx *)gf_filter_get_udta(filter);
+	GF_Err e = GF_OK;
+	u32 size;
+	int n;
 
+	if (!ctx->ipid)
+		return GF_OK;
 	pck = gf_filter_pid_get_packet(ctx->ipid);
 	if (!pck)
 	{
-		if (gf_filter_pid_is_eos(ctx->ipid))
-		{
-			gf_filter_pid_set_eos(ctx->opid);
-			return GF_EOS;
-		}
-		return GF_OK;
+		if (!gf_filter_pid_is_eos(ctx->ipid))
+			return GF_OK;
+		if (ctx->started && ctx->dec)
+			wmadec_send(ctx, ctx->frame, (u32)wma_flush(ctx->dec, ctx->frame));
+		ctx->started = GF_FALSE;
+		if (ctx->nb_errors)
+			GF_LOG(GF_LOG_WARNING, GF_LOG_CODEC, ("[WMADec] %u frames could not be decoded and were skipped\n", ctx->nb_errors));
+		ctx->nb_errors = 0;
+		gf_filter_pid_set_eos(ctx->opid);
+		return GF_EOS;
 	}
 	data = gf_filter_pck_get_data(pck, &size);
-	if (!data || !size)
+	if (data && size && ctx->dec)
 	{
-		gf_filter_pid_drop_packet(ctx->ipid);
-		return GF_IO_ERR;
-	}
-
-	wf = wma_open(data, size, &err);
-	if (!wf)
-	{
-		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[WMADec] %s\n", wmadec_error(err)));
-		gf_filter_pid_drop_packet(ctx->ipid);
-		return (err == WMA_ERR_CODEC) ? GF_NOT_SUPPORTED : GF_NON_COMPLIANT_BITSTREAM;
-	}
-
-	channels = (u32)wma_channels(wf);
-	sample_rate = (u32)wma_sample_rate(wf);
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT(sample_rate));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(sample_rate));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(channels));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT,
-		&PROP_LONGUINT((channels == 1) ? GF_AUDIO_CH_FRONT_CENTER : (GF_AUDIO_CH_FRONT_LEFT | GF_AUDIO_CH_FRONT_RIGHT)));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_BITRATE, &PROP_UINT((u32)wma_bit_rate(wf)));
-
-	acc = (s16 *)gf_malloc(sizeof(s16) * WMADEC_PACKET_FRAMES * channels);
-	frame = (s16 *)gf_malloc(sizeof(s16) * wma_max_samples() * channels);
-	if (!acc || !frame)
-	{
-		if (acc) gf_free(acc);
-		if (frame) gf_free(frame);
-		wma_close(wf);
-		gf_filter_pid_drop_packet(ctx->ipid);
-		return GF_OUT_OF_MEM;
-	}
-
-	/* Decode frame by frame, gathering the frames into packets of
-	   WMADEC_PACKET_FRAMES. A frame that fails is skipped, as players do. */
-	for (;;)
-	{
-		u32 got, off = 0;
-		int n = wma_decode(wf, frame);
-		if (n == 0)
-			break;
-		if (n < 0)
+		if (!ctx->started)
 		{
-			errors++;
-			continue;
+			const u64 cts = gf_filter_pck_get_cts(pck);
+			ctx->started = GF_TRUE;
+			ctx->first = (cts == GF_FILTER_NO_TS) ? 0 : gf_timestamp_rescale(cts, ctx->timescale, ctx->rate);
+			ctx->sent = 0;
+			ctx->skip = 2 * (u32)wma_frame_samples(ctx->dec);
 		}
-		got = (u32)n;
-		while (got)
+		wma_packet(ctx->dec, data, size);
+		/* a frame that fails is skipped, as players do */
+		while (!e && ((n = wma_decode(ctx->dec, ctx->frame)) != 0))
 		{
-			u32 k = WMADEC_PACKET_FRAMES - pending;
-			if (k > got)
-				k = got;
-			memcpy(acc + pending * channels, frame + off * channels, k * channels * sizeof(s16));
-			pending += k;
-			off += k;
-			got -= k;
-			if (pending == WMADEC_PACKET_FRAMES)
-			{
-				wmadec_send(ctx, acc, pending, channels, cts);
-				cts += pending;
-				pending = 0;
-			}
+			if (n < 0)
+				ctx->nb_errors++;
+			else
+				e = wmadec_send(ctx, ctx->frame, (u32)n);
 		}
 	}
-	if (pending)
-	{
-		wmadec_send(ctx, acc, pending, channels, cts);
-		cts += pending;
-	}
-	if (errors)
-		GF_LOG(GF_LOG_WARNING, GF_LOG_CODEC, ("[WMADec] %u frames could not be decoded and were skipped\n", errors));
-	gf_free(acc);
-	gf_free(frame);
-	wma_close(wf);
 	gf_filter_pid_drop_packet(ctx->ipid);
+	return e;
+}
 
-	if (!cts)
-		return GF_NON_COMPLIANT_BITSTREAM;
-	gf_filter_pid_set_eos(ctx->opid);
-	return GF_EOS;
+static void wmadec_finalize(GF_Filter *filter)
+{
+	wmadec_close((GF_WMADecCtx *)gf_filter_get_udta(filter));
 }
 
 static const GF_FilterCapability WMADecCaps[] =
 	{
-		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
-		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "wma"),
-		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "audio/x-ms-wma"),
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_CODECID, GF_4CC('W', 'M', 'A', '1')),
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_CODECID, GF_4CC('W', 'M', 'A', '2')),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_RAW),
 };
@@ -210,11 +189,12 @@ static const GF_FilterCapability WMADecCaps[] =
 GF_FilterRegister WMADecoderRegister = {
 	.name = "wmadec",
 	GF_FS_SET_DESCRIPTION("WMA decoder")
-		GF_FS_SET_HELP("This filter decodes Windows Media Audio versions 1 and 2 in ASF (.wma) using Rockbox's fixed-point libwma.")
+		GF_FS_SET_HELP("This filter decodes Windows Media Audio versions 1 and 2 using Rockbox's fixed-point libwma.")
 			.private_size = sizeof(GF_WMADecCtx),
 	SETCAPS(WMADecCaps),
 	.configure_pid = wmadec_configure_pid,
 	.process = wmadec_process,
+	.finalize = wmadec_finalize,
 };
 
 const GF_FilterRegister *EMSCRIPTEN_KEEPALIVE wmadec_register(GF_FilterSession *session)

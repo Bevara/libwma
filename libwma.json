@@ -3,21 +3,18 @@
     "Format": [
         "WMA"
     ],
-    "version": "1.0.0",
+    "version": "1.0.3",
     "description": "Windows Media Audio v1/v2 decoder",
     "filters": [
         "wmadec"
     ],
-    "help": "This filter decodes Windows Media Audio versions 1 and 2 in ASF (.wma) using Rockbox's fixed-point libwma.",
+    "help": "This filter decodes Windows Media Audio versions 1 and 2 using Rockbox's fixed-point libwma.",
     "support": [
         "audio"
     ],
     "sources": "https://bevara.ddns.net/sources/libwma.accessor",
     "filter_source": {
         "wmadec": "dec_wma.c"
-    },
-    "extension": {
-        "wma": "audio"
     },
     "using": [
         "mm_solver_minimal_1.0.1",
@@ -32,8 +29,13 @@
         "mm_solver_1.0.7",
         "mm_solver_1.0.8",
         "mm_solver_1.0.9",
+        "mm_solver_1.0.10",
+        "mm_solver_1.0.11",
+        "mm_solver_1.0.14",
+        "mm_solver_1.0.15",
         "mm_solver_1.0.17",
-        "mm_solver_1.0.18"
+        "mm_solver_1.0.18",
+        "mm_solver_1.0.19"
     ],
     "patents": {
         "status": "under-review",
